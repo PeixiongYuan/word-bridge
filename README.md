@@ -56,6 +56,7 @@ Only instructions, document text and replacement images travel over the tunnel. 
 | `word_replace_image` | Replaces one picture with a new image, as a tracked change |
 | `word_insert_equation` | Inserts a real Word equation, written in LaTeX, next to an anchor text |
 | `word_delete_equation` | Deletes the equation next to an anchor text, as a tracked change |
+| `word_format_equation` | Sets the font and/or size of one equation, of every equation, or only of the parts in a given font, as tracked formatting changes |
 | `word_list_changes` | Lists pending revisions and comments |
 
 Every write is a tracked change or a comment, authored as the name set in `config.json` (default `Claude`). The bridge never saves, closes, opens, accepts or rejects anything.
@@ -140,6 +141,8 @@ The first time the server talks to Word, macOS may ask whether to allow it to co
 - **Existing equations are protected.** Nothing is written into an equation: an edit whose text lies inside one or spans one is refused, and so is a new equation placed directly against another, which Word would merge into one. Text inserted right behind an equation would normally become part of it; the bridge writes it so that it stays normal text, at the price of one re-typed character in the tracked changes.
 - **Reading.** Word reports an equation as its characters with a paragraph mark at every structure boundary, so a simple fraction reads as three short lines. In a document with up to 40 equations the bridge finds each one and shows it on one line as `⟦…⟧`. In a document with more, the text is left as Word reports it, because Word needs about 50 ms per equation to say where it is.
 - **Correcting.** `word_delete_equation` removes the equation next to an anchor text. When that equation is the agent's own insertion and you have not accepted it yet, it disappears without leaving a revision.
+
+- **Fonts and sizes.** `word_format_equation` sets the font and/or the size of the equation next to an anchor text, or of every equation with `all_equations`. `only_font` limits the change to the parts that are in a given font now, for example to move equations typed in DejaVu Math TeX Gyre over to Cambria Math and leave the rest alone. `dry_run` lists which fonts the equations use and what would change, without changing anything. The changes are tracked formatting changes; parts already in the wanted font are left alone, and tracked-deleted equations are skipped. Use a math font (Cambria Math, STIX Two Math, ...): with a text font such as Times New Roman, Word keeps drawing letters, operators and structures with a math font. The font is set in the slot Word uses for Latin text, which is the one Word draws equations with, so symbols such as × and ≥ that Word files as Asian text are covered too. The document's default equation font (Equation Options) cannot be changed through Word's scripting interface; the result reports it.
 
 Not supported: equation numbers, editing an equation in place, and upright bold (`\mathbf` and `\boldsymbol` both come out bold italic). The read-back confirms where the equation is and that Word built all of it. It cannot confirm that the formula looks right, so check new formulas in Word.
 

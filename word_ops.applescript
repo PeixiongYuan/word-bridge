@@ -431,6 +431,97 @@ on locateVisible(d, findText, occ)
 	return {"ok", n, k, t, docEnd, excess}
 end locateVisible
 
+-- The equation that directly follows (placeWhere "after") or precedes ("before") the occ-th occurrence of findText.
+-- Paragraph marks and spaces between the two are skipped.
+-- Returns {"ok", start, end, its text, visible index of its first character, the document's text, docEnd},
+-- or {the error to return, ...} when the anchor or the equation is not found where expected.
+on equationNextTo(d, findText, occ, placeWhere)
+	set {locStatus, n, k, t, docEnd, excess} to my locateVisible(d, findText, occ)
+	if locStatus is not "ok" then return {"ERR" & my fieldSep & locStatus & my fieldSep & n, -1, -1, "", 0, t, docEnd}
+	set findLen to count of findText
+	set pS to my posForVisible(d, k, docEnd, excess)
+	set pE to my endForVisible(d, pS, findLen, docEnd)
+	set got to my readRange(d, pS, pE)
+	if not (my textsEqual(got, findText)) then return {my anchorMismatch(d, pS, pE, got), -1, -1, "", 0, t, docEnd}
+	set noEq to "ERR" & my fieldSep & "no_equation"
+	set tLen to count of t
+	-- kx: index (from 0) of the visible character next to the anchor on that side
+	if placeWhere is "after" then
+		set kx to k + findLen
+		set stepBy to 1
+	else
+		set kx to k - 1
+		set stepBy to -1
+	end if
+	set hitPos to -1
+	repeat 4 times
+		if kx < 0 or kx ≥ tLen then exit repeat
+		set x to my posForVisible(d, kx, docEnd, excess)
+		if (my countMath(d, x, x + 1)) > 0 then
+			set hitPos to x
+			exit repeat
+		end if
+		set chId to id of (character (kx + 1) of t)
+		if not (chId is 13 or chId is 32 or chId is 160) then exit repeat
+		set kx to kx + stepBy
+	end repeat
+	if hitPos < 0 then return {noEq, -1, -1, "", 0, t, docEnd}
+	set {zA, zB} to my equationAt(d, hitPos)
+	if zA < 0 then return {noEq, -1, -1, "", 0, t, docEnd}
+	set eqRead to my readRange(d, zA, zB)
+	if eqRead is "" then return {noEq, -1, -1, "", 0, t, docEnd}
+	-- The equation's text must sit at that place in the document's text
+	set kA to my vis(d, 0, zA)
+	set eqLen to count of eqRead
+	set bad to "ERR" & my fieldSep & "verify_failed" & my fieldSep & eqRead
+	if (kA + eqLen) > tLen then return {bad, -1, -1, "", 0, t, docEnd}
+	if not (my textsEqual(text (kA + 1) thru (kA + eqLen) of t, eqRead)) then return {bad, -1, -1, "", 0, t, docEnd}
+	return {"ok", zA, zB, eqRead, kA, t, docEnd}
+end equationNextTo
+
+-- Font of [p,q) for Latin text; "" when it holds more than one font.
+-- (name would report the East Asian font for symbols such as × or ≥ in runs marked as Asian text,
+-- but inside an equation Word draws those with the Latin font too, and that slot is the one these tools set.)
+on fontOf(d, p, q)
+	tell application "Microsoft Word"
+		set nm to ascii name of font object of (create range d start p end q)
+	end tell
+	if nm is missing value then return ""
+	return nm
+end fontOf
+
+-- Font size of [p,q) in half points. (Word reports the first character's size for a range with mixed sizes.)
+on halfPointsOf(d, p, q)
+	tell application "Microsoft Word"
+		set sz to font size of font object of (create range d start p end q)
+	end tell
+	try
+		return ((sz * 2) as integer) as text
+	on error
+		return "?"
+	end try
+end halfPointsOf
+
+-- For an equation in several fonts: the fonts in [a,b), joined by " + ", and the stretches whose font is fontName
+-- (none when fontName is ""), as a list of {start, end}. One request to Word per position.
+on scanFonts(d, a, b, fontName)
+	set seen to {}
+	set spans to {}
+	set spanA to -1
+	repeat with x from a to (b - 1)
+		set f to my fontOf(d, x, x + 1)
+		if f is not "" and seen does not contain f then set end of seen to f
+		if fontName is not "" and f is fontName then
+			if spanA < 0 then set spanA to x
+		else if spanA ≥ 0 then
+			set end of spans to {spanA, x}
+			set spanA to -1
+		end if
+	end repeat
+	if spanA ≥ 0 then set end of spans to {spanA, b}
+	return {my joinList(seen, " + "), spans}
+end scanFonts
+
 on run argv
 	set op to item 1 of argv
 	try
@@ -465,6 +556,14 @@ on run argv
 					end repeat
 				end tell
 				return "OK" & my fieldSep & my joinList(docRows, my recSep) & (character id 29) & my joinList(winRows, my recSep)
+			end if
+
+			if op is "fontnames" then
+				-- Every font Word can use, one per record
+				tell application "Microsoft Word"
+					set fl to font names
+				end tell
+				return "OK" & my fieldSep & my joinList(fl, my recSep)
 			end if
 
 			-- argv item 2 is the document's name, optionally followed by ASCII 29 and the location it must have
@@ -1155,52 +1254,157 @@ on run argv
 				if (count of tailText) > 60 then set ctxB to text 1 thru 60 of tailText
 				return "OK" & my fieldSep & nMath1 & my fieldSep & nRev & my fieldSep & postStatus & my fieldSep & nLead & my fieldSep & nTrail & my fieldSep & eqRead & my fieldSep & ctxA & my fieldSep & ctxB
 
+			else if op is "formatequation" then
+				-- argv: formatequation doc mode(one|all) anchorText occurrence where onlyFont newFont newHalfPoints author dryRun
+				-- Set the font and/or the size of one equation (the one next to the anchor, as for deleteequation) or of every equation,
+				-- as tracked formatting changes. With onlyFont, only the stretches currently in that font change.
+				set eqMode to item 3 of argv
+				set onlyFont to item 7 of argv
+				set newFont to item 8 of argv
+				set newHalf to item 9 of argv
+				set authorName to item 10 of argv
+				set dryRun to ((item 11 of argv) is "1")
+				set gs to character id 29
+				tell application "Microsoft Word"
+					set docMathFont to math font name of d
+					set nr0 to count of revisions of d
+					set t to content of text object of d
+					set nMath to count of math objects of d
+				end tell
+				if docMathFont is missing value then set docMathFont to ""
+				set eqList to {}
+				set ctxA to ""
+				set ctxB to ""
+				if eqMode is "one" then
+					set {eqStatus, zA, zB, eqRead, kA, t, docEnd} to my equationNextTo(d, item 4 of argv, (item 5 of argv) as integer, item 6 of argv)
+					if eqStatus is not "ok" then return eqStatus
+					set end of eqList to {0, zA, zB}
+					if kA > 0 then
+						set ctxFrom to kA - 59
+						if ctxFrom < 1 then set ctxFrom to 1
+						set ctxA to text ctxFrom thru kA of t
+					end if
+					set kEnd to kA + (count of eqRead)
+					if kEnd < (count of t) then
+						set ctxTo to kEnd + 60
+						if ctxTo > (count of t) then set ctxTo to (count of t)
+						set ctxB to text (kEnd + 1) thru ctxTo of t
+					end if
+				else
+					repeat with i from 1 to nMath
+						tell application "Microsoft Word"
+							set eqRange to text range of (math object i of d)
+							set a to start of content of eqRange
+							set b to end of content of eqRange
+						end tell
+						set end of eqList to {i, a, b}
+					end repeat
+				end if
+				set rows to {}
+				set firstA to -1
+				set firstB to -1
+				set nWritten to 0
+				tell application "Microsoft Word"
+					set oldName to user name
+				end tell
+				try
+					repeat with e in eqList
+						set {i, a, b} to contents of e
+						set eqRead to my readRange(d, a, b)
+						set fNow to ""
+						set hNow to ""
+						set nSpans to 0
+						if eqRead is "" then
+							-- Nothing visible: the whole equation is a tracked deletion
+							set eqStatus to "deleted"
+						else
+							set fNow to my fontOf(d, a, b)
+							set hNow to my halfPointsOf(d, a, b)
+							if fNow is "" then
+								-- Several fonts: name them, and find the stretches in onlyFont
+								set {fNow, inOnly} to my scanFonts(d, a, b, onlyFont)
+								if onlyFont is "" then
+									set spans to {{a, b}}
+								else
+									set spans to inOnly
+								end if
+							else if onlyFont is "" or fNow is onlyFont then
+								set spans to {{a, b}}
+							else
+								set spans to {}
+							end if
+							set nSpans to count of spans
+							if nSpans is 0 then
+								set eqStatus to "other_font"
+							else
+								-- Already as wanted? (the size is read for the whole range and for its last character, since a mixed range reports its first one)
+								set isDone to true
+								repeat with sp in spans
+									set {p, q} to contents of sp
+									if newFont is not "" and not ((my fontOf(d, p, q)) is newFont) then set isDone to false
+									if newHalf is not "" then
+										if (my halfPointsOf(d, p, q)) is not newHalf or (my halfPointsOf(d, q - 1, q)) is not newHalf then set isDone to false
+									end if
+								end repeat
+								if isDone then
+									set eqStatus to "already"
+								else if dryRun then
+									set eqStatus to "would_change"
+								else
+									tell application "Microsoft Word"
+										set track revisions of d to true
+										if authorName is not "" then set user name to authorName
+										repeat with sp in spans
+											set {p, q} to contents of sp
+											set r to create range d start p end q
+											if newFont is not "" then set name of font object of r to newFont
+											if newHalf is not "" then set font size of font object of r to ((newHalf as integer) / 2)
+										end repeat
+										set user name to oldName
+									end tell
+									set nWritten to nWritten + 1
+									if firstA < 0 then
+										set {firstA, firstB} to contents of (item 1 of spans)
+									end if
+									-- Read every stretch back
+									set eqStatus to "changed"
+									repeat with sp in spans
+										set {p, q} to contents of sp
+										if newFont is not "" and not ((my fontOf(d, p, q)) is newFont) then set eqStatus to "check_failed"
+										if newHalf is not "" then
+											if (my halfPointsOf(d, p, q)) is not newHalf or (my halfPointsOf(d, q - 1, q)) is not newHalf then set eqStatus to "check_failed"
+										end if
+									end repeat
+								end if
+							end if
+						end if
+						set end of rows to (i as text) & gs & fNow & gs & hNow & gs & nSpans & gs & eqStatus & gs & eqRead
+					end repeat
+				on error errMsg
+					tell application "Microsoft Word"
+						set user name to oldName
+					end tell
+					return "ERR" & my fieldSep & "write_failed" & my fieldSep & nWritten & my fieldSep & errMsg
+				end try
+				tell application "Microsoft Word"
+					set nr1 to count of revisions of d
+					set t2 to content of text object of d
+				end tell
+				set sameText to "1"
+				if not (my textsEqual(t2, t)) then set sameText to "0"
+				set firstRev to ""
+				if firstA ≥ 0 then set firstRev to my revisionAt(d, firstA, firstB)
+				return "OK" & my fieldSep & docMathFont & my fieldSep & nMath & my fieldSep & nr0 & my fieldSep & nr1 & my fieldSep & sameText & my fieldSep & firstRev & my fieldSep & ctxA & my fieldSep & ctxB & my fieldSep & my joinList(rows, my recSep)
+
 			else if op is "deleteequation" then
 				-- argv: deleteequation doc anchorText occurrence where(before|after) author
 				-- Delete, as a tracked change, the equation that directly follows (after) or precedes (before) the anchor text.
 				-- Paragraph marks and spaces between the two are skipped. An equation that fills a paragraph goes together with its paragraph mark.
-				set findText to item 3 of argv
-				set occ to (item 4 of argv) as integer
-				set placeWhere to item 5 of argv
 				set authorName to item 6 of argv
-				set {locStatus, n, k, t, docEnd, excess} to my locateVisible(d, findText, occ)
-				if locStatus is not "ok" then return "ERR" & my fieldSep & locStatus & my fieldSep & n
-				set findLen to count of findText
-				set pS to my posForVisible(d, k, docEnd, excess)
-				set pE to my endForVisible(d, pS, findLen, docEnd)
-				set got to my readRange(d, pS, pE)
-				if not (my textsEqual(got, findText)) then return my anchorMismatch(d, pS, pE, got)
+				set {eqStatus, zA, zB, eqRead, kA, t, docEnd} to my equationNextTo(d, item 3 of argv, (item 4 of argv) as integer, item 5 of argv)
+				if eqStatus is not "ok" then return eqStatus
 				set tLen to count of t
-				-- kx: index (from 0) of the visible character next to the anchor on that side
-				if placeWhere is "after" then
-					set kx to k + findLen
-					set stepBy to 1
-				else
-					set kx to k - 1
-					set stepBy to -1
-				end if
-				set hitPos to -1
-				repeat 4 times
-					if kx < 0 or kx ≥ tLen then exit repeat
-					set x to my posForVisible(d, kx, docEnd, excess)
-					if (my countMath(d, x, x + 1)) > 0 then
-						set hitPos to x
-						exit repeat
-					end if
-					set chId to id of (character (kx + 1) of t)
-					if not (chId is 13 or chId is 32 or chId is 160) then exit repeat
-					set kx to kx + stepBy
-				end repeat
-				if hitPos < 0 then return "ERR" & my fieldSep & "no_equation"
-				set {zA, zB} to my equationAt(d, hitPos)
-				if zA < 0 then return "ERR" & my fieldSep & "no_equation"
-				set eqRead to my readRange(d, zA, zB)
-				if eqRead is "" then return "ERR" & my fieldSep & "no_equation"
-				-- The equation's text must sit at that place in the document's text
-				set kA to my vis(d, 0, zA)
 				set eqLen to count of eqRead
-				if (kA + eqLen) > tLen then return "ERR" & my fieldSep & "verify_failed" & my fieldSep & eqRead
-				if not (my textsEqual(text (kA + 1) thru (kA + eqLen) of t, eqRead)) then return "ERR" & my fieldSep & "verify_failed" & my fieldSep & eqRead
 				-- Alone in its paragraph: take the paragraph mark behind it along, so that no empty paragraph is left.
 				-- (The mark in front stays: removing that one would give the paragraph above the formatting of the equation's paragraph.)
 				set dropMark to 0

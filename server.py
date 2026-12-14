@@ -41,7 +41,7 @@ AUDIT_PATH = os.path.join(BASE, "audit.log")
 SCRIPT_PATH = os.path.join(BASE, "word_ops.applescript")
 
 US, RS, GS = "\x1f", "\x1e", "\x1d"
-SERVER_INFO = {"name": "word-bridge", "version": "1.6.0"}
+SERVER_INFO = {"name": "word-bridge", "version": "1.7.0"}
 MAX_IMAGE_BYTES = 120 * 1024 * 1024
 KNOWN_PROTOCOLS = ("2025-06-18", "2025-03-26", "2024-11-05")
 
@@ -70,6 +70,7 @@ INSTRUCTIONS = (
     "in a document with many equations they are not grouped, and each reads as short fragments, often in mathematical italic letters, on lines of their own. "
     "Never use an equation's text or the brackets as find or anchor, and do not edit inside it. "
     "To correct an equation, remove it with word_delete_equation and insert a new one. "
+    "To change the font or size of equations (one, all, or only those in a given font), use word_format_equation, with dry_run=true first. "
     "The read-back cannot show whether a formula looks right, so tell the user which formula you put where.\n"
     "10. Formatting: word_format_text makes text bold, italic, underlined, coloured, highlighted, superscript or subscript (or undoes that) "
     "as a tracked formatting change, without touching the text. Text you read carries no formatting, so ask the user or look at the passage's meaning "
@@ -1095,6 +1096,150 @@ def tool_delete_equation(args):
             f"The document now has {n_rev} pending revisions.")
 
 
+_font_cache = {"time": 0.0, "names": {}}
+
+
+def word_fonts():
+    """Word's font names, keyed by lower case; asked from Word at most every ten minutes."""
+    if time.time() - _font_cache["time"] > 600 or not _font_cache["names"]:
+        names = [n for n in run_word("fontnames").split(RS) if n]
+        _font_cache["names"] = {n.lower(): n for n in names}
+        _font_cache["time"] = time.time()
+    return _font_cache["names"]
+
+
+def is_math_font(name):
+    # A font with a MATH table: Cambria Math, STIX Two Math, Latin Modern Math, DejaVu Math TeX Gyre, Noto Sans Math and the like
+    return re.search(r"\bMath\b", name, re.IGNORECASE) is not None
+
+
+EQ_STATUS = {"changed": "changed", "already": "already so, left as it was", "would_change": "would change",
+             "other_font": "not in that font, left as it was", "deleted": "a tracked deletion, left as it was",
+             "check_failed": "CHECK FAILED"}
+
+
+def tool_format_equation(args):
+    name = args["document"]
+    cfg, spec = check_doc(name)
+    every = bool(args.get("all_equations", False))
+    anchor = plain_only(to_word(args.get("anchor") or ""), "an anchor")
+    where = args.get("position", "after")
+    occurrence = max(0, int(args.get("occurrence", 0)))
+    dry_run = bool(args.get("dry_run", False))
+    only_font = " ".join(str(args.get("only_font") or "").split())
+    if every == bool(anchor):
+        raise ToolError("Say which equations to format: give anchor (the normal text next to one equation) or all_equations=true, not both.")
+    if where not in ("after", "before"):
+        raise ToolError("position must be after or before.")
+    font = " ".join(str(args.get("font") or "").split())
+    half = ""
+    if args.get("size_pt") is not None:
+        try:
+            size = float(args["size_pt"])
+        except (TypeError, ValueError):
+            raise ToolError("size_pt must be a number of points, such as 10.5 or 12.")
+        if not 1 <= size <= 1638 or abs(size * 2 - round(size * 2)) > 1e-9:
+            raise ToolError("size_pt must be between 1 and 1638 points, in steps of 0.5.")
+        half = str(round(size * 2))
+    if not font and not half:
+        raise ToolError("Give font, size_pt, or both.")
+    notes = []
+    if font:
+        known = word_fonts()
+        if font.lower() not in known:
+            close = difflib.get_close_matches(font.lower(), list(known), n=3, cutoff=0.6)
+            hint = (" Did you mean: " + ", ".join(known[c] for c in close) + "?") if close else ""
+            raise ToolError(f"Word on the user's Mac has no font called {font!r}, so nothing was changed.{hint} "
+                            "Equations normally use a math font such as Cambria Math.")
+        font = known[font.lower()]
+        if not is_math_font(font):
+            notes.append(f"NOTE: {font} is not a math font. Word keeps drawing italic letters, Greek letters, operators and the structure "
+                         "of an equation (fraction bars, brackets, big operators) with a math font, so mainly upright text such as "
+                         "function names and words typed as normal text take this font, and the equation may look mixed. "
+                         "For a uniform look, use a math font such as Cambria Math or STIX Two Math (a Times-like design).")
+    rest = run_word("formatequation", spec, "all" if every else "one", anchor, occurrence, where, only_font, font, half,
+                    cfg.get("author", "Claude"), "1" if dry_run else "0", timeout=280)
+    doc_font, n_math, nr0, nr1, same, first_rev, ctx_a, ctx_b, body = rest.split(US, 8)
+    rows = []
+    for row in body.split(RS) if body else []:
+        idx, f_now, h_now, n_spans, status, eq_text = (row.split(GS, 5) + [""] * 6)[:6]
+        rows.append({"index": int(idx), "font": f_now, "size": (int(h_now) / 2 if h_now.isdigit() else None),
+                     "parts": int(n_spans or 0), "status": status, "text": eq_text})
+    changed = [r for r in rows if r["status"] in ("changed", "check_failed")]
+    failed = [r for r in rows if r["status"] == "check_failed"]
+    untracked = bool(changed) and int(nr1) == int(nr0) and not first_rev
+    verified = same == "1" and not failed and not untracked
+    want = ", ".join(x for x in (f"font {font}" if font else "", f"size {float(half) / 2:g} pt" if half else "") if x)
+    if not dry_run:
+        audit({"tool": "format_equation", "document": name, "location": spec.partition(GS)[2],
+               "scope": "all" if every else {"anchor": anchor, "where": where, "occurrence": occurrence},
+               "only_font": only_font or None, "font": font or None, "size_pt": float(half) / 2 if half else None,
+               "changed": [[r["index"], r["font"], flat_equation(r["text"])[:80]] for r in changed], "verified": verified})
+
+    def describe(r):
+        size = f"{r['size']:g} pt" if r["size"] else "size unknown"
+        font_now = r["font"] or "font unknown"
+        part = f", {r['parts']} part(s) in {only_font}" if only_font and r["parts"] and " + " in r["font"] else ""
+        label = f"#{r['index']} " if r["index"] else ""
+        shown_eq = flat_equation(r["text"]) if r["text"] else "(deleted equation)"
+        if len(shown_eq) > 72:
+            shown_eq = shown_eq[:70] + "…⟧"
+        return f"{label}{shown_eq}  [{font_now}, {size}{part}] → {EQ_STATUS.get(r['status'], r['status'])}"
+
+    lines = []
+    scope = f"all {n_math} equations" if every else "the equation " + ("after" if where == "after" else "before") + " the anchor text"
+    filt = f", only the parts in {only_font}" if only_font else ""
+    if dry_run:
+        n_would = sum(r["status"] == "would_change" for r in rows)
+        lines.append(f"Dry run, nothing was changed. Setting {want} on {scope}{filt} would change {n_would} equation(s).")
+    elif changed:
+        lines.append(f"Set {want} on {len(changed)} equation(s), as tracked formatting changes ({scope}{filt}). The text was not changed.")
+    else:
+        lines.append(f"Nothing was changed: no equation needed it ({scope}{filt}).")
+    lines.append(f"The document's default equation font (Equation Options) is {doc_font or 'not set'}; it is not changed by this tool.")
+    lines.extend(notes)
+    shown = rows if not every else [r for r in rows if r["status"] in ("changed", "check_failed", "would_change")]
+    counts = {}
+    for r in rows:
+        counts[r["status"]] = counts.get(r["status"], 0) + 1
+    if every:
+        lines.append("Equations by outcome: " + ", ".join(f"{EQ_STATUS.get(k, k)}: {v}" for k, v in counts.items()) + ".")
+        fonts, mixed = {}, {}
+        for r in rows:
+            if r["status"] != "deleted" and r["font"]:
+                names = r["font"].split(" + ")
+                for f in names:
+                    fonts[f] = fonts.get(f, 0) + 1
+                    if len(names) > 1:
+                        mixed[f] = mixed.get(f, 0) + 1
+        lines.append("Fonts in the equations before this call (number of equations using each): "
+                     + ", ".join(f"{k}: {v}" + (f" ({mixed[k]} of them together with another font)" if k in mixed else "")
+                                 for k, v in sorted(fonts.items(), key=lambda kv: -kv[1])) + ".")
+    for r in shown[:80]:
+        lines.append("- " + describe(r))
+    if len(shown) > 80:
+        lines.append(f"- … and {len(shown) - 80} more.")
+    if not dry_run and changed:
+        if untracked:
+            lines.append("WARNING: Word applied the formatting but did not record it as a tracked change, which means the option "
+                         "'Track formatting' is off in the user's Word (Review > Track Changes options). The change is NOT tracked. "
+                         "Stop formatting and tell the user.")
+        else:
+            lines.append(f"Word shows these as formatting changes. The document has {nr1} pending revisions.")
+    if failed:
+        lines.append("WARNING: Word does not report the requested font or size on the equation(s) marked CHECK FAILED; part of it may have been applied. "
+                     "Stop editing this document and tell the user.")
+    if same != "1":
+        lines.append("WARNING: the document's text read back differently from before, although only formatting should have changed. "
+                     "Stop editing this document and tell the user.")
+    if not every and rows:
+        lines.append(f"The equation sits here: …{visible(ctx_a)}«{flat_equation(rows[0]['text'])}»{visible(ctx_b)}…")
+    if not dry_run and changed and verified:
+        lines.append("Verified by reading the font and size back from Word. The read-back cannot show how the equation looks: "
+                     "tell the user which equations you changed.")
+    return "\n".join(lines)
+
+
 DOC_PROP = {"type": "string", "description": "Document file name, for example report.docx. Use word_list_documents to see which documents are available."}
 OCC_PROP = {"type": "integer", "description": "When the anchor text occurs more than once, which occurrence to use (counting from 1). Omit or 0 to require it to be unique.", "default": 0}
 
@@ -1229,6 +1374,26 @@ TOOLS = [
          "occurrence": OCC_PROP},
          "required": ["document", "anchor"]},
      "handler": tool_delete_equation},
+    {"name": "word_format_equation",
+     "description": ("Change the font and/or the font size of equations as tracked formatting changes, without changing what they say: "
+                     "one equation (the one right after or before an anchor text, found as for word_delete_equation) or every equation in the document "
+                     "with all_equations=true. only_font limits the change to the parts that are now in that font, for example to switch equations "
+                     "typed in DejaVu Math TeX Gyre over to Cambria Math and leave everything else alone. "
+                     "Run it first with dry_run=true to see which fonts the equations use and what would change. "
+                     "Use a math font (Cambria Math, STIX Two Math, ...): with a text font such as Times New Roman, Word still draws letters, "
+                     "operators and structures with a math font. The document's default equation font (Equation Options) is reported, not changed."),
+     "inputSchema": {"type": "object", "properties": {
+         "document": DOC_PROP,
+         "font": {"type": "string", "description": "New font name, for example \"Cambria Math\" or \"STIX Two Math\"; it must be installed in the user's Word."},
+         "size_pt": {"type": "number", "description": "New font size in points, in steps of 0.5, for example 10.5 or 12."},
+         "all_equations": {"type": "boolean", "description": "true formats every equation in the document. Use either this or anchor.", "default": False},
+         "anchor": {"type": "string", "description": "Normal text right next to the one equation to format (matching character for character, and unique). Use either this or all_equations."},
+         "position": {"type": "string", "enum": ["after", "before"], "description": "Whether the equation comes after or before the anchor; default after.", "default": "after"},
+         "occurrence": OCC_PROP,
+         "only_font": {"type": "string", "description": "Only change the parts of the equations that are now in this font; parts in other fonts stay as they are."},
+         "dry_run": {"type": "boolean", "description": "true only reports which equations would change and the fonts they have now; nothing is changed.", "default": False}},
+         "required": ["document"]},
+     "handler": tool_format_equation},
     {"name": "word_replace_image",
      "description": ("Replace one picture in the document with a new image as a tracked change: the new picture keeps the old one's displayed width, and its height follows the new image's proportions. "
                      "image_path is a file path ON THE MACHINE YOU ARE RUNNING ON; the local client reads the file and sends it. "
